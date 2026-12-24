@@ -6,6 +6,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, apiRequest } from "../utils/api";
 
 interface UseApiReturn<T> {
   data: T | null;
@@ -14,9 +15,6 @@ interface UseApiReturn<T> {
   refetch: () => void;
 }
 
-const API_BASE =
-  import.meta.env.VITE_API_URL || "";
-
 async function fetchWithRetry<T>(
   url: string,
   retries = 3,
@@ -24,13 +22,10 @@ async function fetchWithRetry<T>(
 ): Promise<T> {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(`${API_BASE}${url}`);
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-      }
-      return (await res.json()) as T;
+      return await apiRequest<T>(url);
     } catch (err) {
-      if (attempt === retries) throw err;
+      const loggedOut = err instanceof ApiError && err.status === 401;
+      if (loggedOut || attempt === retries) throw err;
       await new Promise((r) => setTimeout(r, delayMs * attempt));
     }
   }

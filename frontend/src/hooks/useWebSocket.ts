@@ -9,6 +9,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { reportSessionLost } from "../utils/api";
 import { WsMessage } from "../utils/types";
 
 interface UseWebSocketOptions {
@@ -25,6 +26,9 @@ interface UseWebSocketReturn {
 const WS_URL =
   import.meta.env.VITE_WS_URL ||
   `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
+
+/** Sent by the backend when the login behind an open feed has ended. */
+const CLOSE_SESSION_ENDED = 4401;
 
 const INITIAL_DELAY = 1000;
 const MAX_DELAY = 30_000;
@@ -72,9 +76,13 @@ export function useWebSocket({
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (!mountedRef.current) return;
         setConnected(false);
+        if (event.code === CLOSE_SESSION_ENDED) {
+          reportSessionLost();
+          return;
+        }
         // Schedule reconnect with exponential back-off
         timerRef.current = setTimeout(() => {
           delayRef.current = Math.min(delayRef.current * 2, MAX_DELAY);
