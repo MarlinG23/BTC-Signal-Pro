@@ -7,6 +7,7 @@ A production-grade Bitcoin trading signal application with real-time WebSocket d
 ```
 btc-signal-pro/
 ├── backend/                  FastAPI + Python 3.11
+│   ├── auth/                 Login, sessions, accounts, access control
 │   ├── main.py               App entry point, REST + WebSocket routes
 │   ├── config.py             Pydantic settings (loaded from .env)
 │   ├── indicators/
@@ -41,7 +42,7 @@ btc-signal-pro/
 
 ```bash
 cp .env.example .env
-# Fill in your API keys in .env
+# Set OWNER_PASSWORD in .env (12+ characters); API keys are optional
 docker-compose up --build
 ```
 
@@ -61,13 +62,13 @@ API Docs → http://localhost:8000/docs
 
 ```bash
 cp .env.example .env
-# Set DATABASE_URL to your local Postgres instance
+# Set DATABASE_URL to your local Postgres instance, and OWNER_PASSWORD
 cd backend
 pip install -r requirements.txt
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-On Windows without PostgreSQL, the backend starts in no-persistence mode (signals and news won't be stored). Use Docker Compose or Railway for full functionality.
+On Windows without PostgreSQL, the backend starts in no-persistence mode (signals and news won't be stored). Logins need the database, so also set `AUTH_ENABLED=false`, which only works locally. Use Docker Compose or Railway for full functionality.
 
 Set `BINANCE_USE_US_ENDPOINT=true` if running on US infrastructure (default).
 
@@ -109,9 +110,21 @@ Take-profit and stop-loss use **ATR(14)**:
 - TP distance = max(ATR × 2, 0.5% of entry)
 - SL distance = max(ATR × 1, 0.3% of entry)
 
+## Access Control
+
+Every route and the `/ws` feed need a login, except `GET /health`. There is no sign-up.
+
+- **Owner**: set by `OWNER_USERNAME` and `OWNER_PASSWORD`. To change the password, change the variable and redeploy; this also logs the owner out everywhere.
+- **Members**: the owner adds, resets and removes them in the **Access** tab. Generated passwords are shown once. Removing someone blocks their requests at once and closes an open live feed within 30 seconds.
+- **Owner-only**: `/api/admin/*`, `/api/users*` and `POST /api/levels`.
+- **Scripts**: send `X-Admin-Key` with the value of `ADMIN_API_KEY`. It only works on `/api/admin/*`.
+- **Research**: one backtest or sweep runs at a time; others get HTTP 429.
+
+New routes are protected by default (`backend/auth/middleware.py`).
+
 ## API Documentation
 
-Interactive docs: `http://localhost:8000/docs` (Swagger UI)
+Interactive docs: `http://localhost:8000/docs` (Swagger UI, local only; turned off when deployed)
 
 ### Key REST Endpoints
 
@@ -144,6 +157,8 @@ See [`.env.example`](.env.example) for the full list with descriptions.
 
 Required for production:
 - `DATABASE_URL` — PostgreSQL connection string (asyncpg driver)
+- `OWNER_PASSWORD` — owner login, 12+ characters (`OWNER_USERNAME` defaults to `owner`)
+- `CORS_ORIGINS` — the frontend's exact URL; `*` is refused when deployed
 
 Recommended on Railway US:
 - `BINANCE_USE_US_ENDPOINT=true` — use Binance.US (geo-block workaround)
@@ -162,7 +177,8 @@ Optional features:
 5. Deploy **frontend** — uses `frontend/railway.toml`
 6. Set frontend `BACKEND_URL` to the backend public URL
 7. Set backend `CORS_ORIGINS` to the frontend public URL
-8. Set all other variables from `.env.example`
+8. Set backend `OWNER_PASSWORD`. Without it the backend refuses to start, and Railway keeps the previous version running
+9. Set all other variables from `.env.example`
 
 GitHub Actions (`.github/workflows/deploy.yml`) runs `railway up --service BTC-Signal-Pro` on push to `main`. Requires `RAILWAY_TOKEN` secret.
 

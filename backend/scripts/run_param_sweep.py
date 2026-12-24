@@ -1,7 +1,7 @@
 """
 30-day quality sweep — async start + poll (avoids Railway 502 timeout).
 
-    python scripts/run_param_sweep.py
+    ADMIN_API_KEY=... python scripts/run_param_sweep.py
 
 Uses POST /api/admin/quick-sweep?async_run=true then polls status.
 """
@@ -9,6 +9,7 @@ Uses POST /api/admin/quick-sweep?async_run=true then polls status.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 
@@ -54,15 +55,21 @@ def main() -> None:
     start_url = f"{base}/api/admin/quick-sweep?days={DAYS}&taker_fee_pct={FEE}&async_run=true"
     status_url = f"{base}/api/admin/param-sweep/status"
 
+    admin_key = os.environ.get("ADMIN_API_KEY")
+    if not admin_key:
+        sys.exit("Set ADMIN_API_KEY to the same value as the backend's.")
+
     print(f"POST {start_url}", flush=True)
     print("(async job — polling every 10s, ~3-5 min compute)", flush=True)
 
-    with httpx.Client(timeout=60.0) as client:
+    with httpx.Client(timeout=60.0, headers={"X-Admin-Key": admin_key}) as client:
         resp = client.post(start_url)
         resp.raise_for_status()
         start = resp.json()
         if start.get("status") == "running":
             print("Sweep already running on server — polling...", flush=True)
+        elif start.get("status") == "busy":
+            sys.exit(start["message"])
         elif start.get("status") != "started":
             _print_summary(start)
             return
