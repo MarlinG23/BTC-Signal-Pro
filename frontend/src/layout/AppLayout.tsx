@@ -5,6 +5,7 @@
 
 import { Outlet } from "react-router-dom";
 import { useLiveData } from "../context/LiveDataContext";
+import { AccountControls } from "../components/AccountControls";
 import { PriceHeader } from "../components/PriceHeader";
 import { DesktopTabNav, MobileTabNav } from "../components/TabNav";
 
@@ -20,7 +21,10 @@ export function AppLayout() {
             connected={connected}
             candles={candleCount}
           />
-          <DesktopTabNav />
+          <div className="mt-3 border-t border-brand-border pt-3 flex items-center justify-end md:justify-between gap-3">
+            <DesktopTabNav />
+            <AccountControls />
+          </div>
         </div>
       </header>
 

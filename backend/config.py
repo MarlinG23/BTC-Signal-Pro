@@ -8,7 +8,7 @@ settings raise a descriptive error before the server starts.
 from functools import lru_cache
 from typing import List
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -67,6 +67,17 @@ class Settings(BaseSettings):
     # this down (e.g. "https://frontend-production-9f903.up.railway.app").
     CORS_ORIGINS: str = "*"
 
+    # ── Access control ────────────────────────────────────────────────────
+    # Set to false only for local development; refused when deployed.
+    AUTH_ENABLED: bool = True
+    OWNER_USERNAME: str = "owner"
+    OWNER_PASSWORD: str = ""
+    SESSION_DAYS: int = Field(default=7, ge=1, le=90)
+    # Optional. Lets scripts call /api/admin/* with an X-Admin-Key header.
+    ADMIN_API_KEY: str = ""
+    # Injected by Railway; used to detect a deployment even if APP_ENV is unset.
+    RAILWAY_PROJECT_ID: str = ""
+
     # ── Signal thresholds ─────────────────────────────────────────────────
     SIGNAL_CONFIDENCE_THRESHOLD: float = 70.0   # quality over speed
     SIGNAL_MIN_INDICATORS: int = 3              # at least 3 indicators must agree
@@ -97,6 +108,16 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.APP_ENV == "production"
+
+    @property
+    def is_deployed(self) -> bool:
+        return self.is_production or bool(self.RAILWAY_PROJECT_ID)
+
+    @property
+    def session_cookie_name(self) -> str:
+        # Browsers only accept the __Host- prefix on Secure cookies, and it
+        # stops other subdomains from planting a cookie with this name.
+        return "__Host-btc_session" if self.is_deployed else "btc_session"
 
     @property
     def firebase_credentials(self) -> dict:

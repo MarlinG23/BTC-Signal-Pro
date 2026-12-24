@@ -31,8 +31,7 @@ import {
 import { isSignalFresh } from "../utils/signalFreshness";
 import { deriveTrend, type TrendLabel } from "../utils/trend";
 import { playSignalBeep, unlockAudio } from "../utils/audio";
-
-const API_BASE = import.meta.env.VITE_API_URL || "";
+import { apiRequest } from "../utils/api";
 
 export interface LiveDataValue {
   livePrice: number | null;
@@ -241,15 +240,9 @@ export function LiveDataProvider({ children }: { children: ReactNode }) {
 
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const res = await fetch(`${API_BASE}/api/backtest?days=${backtestDays}`);
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(
-            (body as { detail?: string }).detail || `HTTP ${res.status}`
-          );
-        }
-        const data = (await res.json()) as BacktestResult;
-        setBacktestResult(data);
+        setBacktestResult(
+          await apiRequest<BacktestResult>(`/api/backtest?days=${backtestDays}`)
+        );
         break;
       } catch (err) {
         if (attempt === 3) {

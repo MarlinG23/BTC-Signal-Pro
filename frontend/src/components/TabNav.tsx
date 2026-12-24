@@ -11,9 +11,11 @@ import {
   Clock,
   FlaskConical,
   Newspaper,
+  Users,
 } from "lucide-react";
+import { useCurrentUser } from "../context/AuthContext";
 
-export const TABS = [
+const TABS = [
   { to: "/", label: "Live", icon: Activity, end: true },
   { to: "/indicators", label: "Indicators", icon: BarChart2, end: false },
   { to: "/history", label: "History", icon: Clock, end: false },
@@ -21,13 +23,23 @@ export const TABS = [
   { to: "/research", label: "Research", icon: FlaskConical, end: false },
 ] as const;
 
+const OWNER_TABS = [
+  ...TABS,
+  { to: "/access", label: "Access", icon: Users, end: false },
+] as const;
+
+function useTabs() {
+  return useCurrentUser().role === "owner" ? OWNER_TABS : TABS;
+}
+
 export function DesktopTabNav() {
+  const tabs = useTabs();
   return (
     <nav
-      className="mt-3 hidden md:flex items-center gap-1 border-t border-brand-border pt-3"
+      className="hidden md:flex items-center gap-1"
       aria-label="App categories"
     >
-      {TABS.map(({ to, label, icon: Icon, end }) => (
+      {tabs.map(({ to, label, icon: Icon, end }) => (
         <NavLink
           key={to}
           to={to}
@@ -50,13 +62,14 @@ export function DesktopTabNav() {
 }
 
 export function MobileTabNav() {
+  const tabs = useTabs();
   return (
     <nav
       className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-brand-border bg-brand-card/95 backdrop-blur pb-[env(safe-area-inset-bottom)]"
       aria-label="App categories"
     >
-      <div className="grid grid-cols-5">
-        {TABS.map(({ to, label, icon: Icon, end }) => (
+      <div className="grid grid-flow-col auto-cols-fr">
+        {tabs.map(({ to, label, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}

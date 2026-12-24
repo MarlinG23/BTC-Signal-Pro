@@ -17,7 +17,7 @@ import json
 import logging
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -26,9 +26,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alerts.manager import AlertManager, AlertType
+from auth.middleware import WS_CLOSE_UNAUTHENTICATED, AuthMiddleware
+from auth.routes import router as auth_router
+from auth.service import auth_service, validate_auth_config
 from config import settings
 from database.candle_backfill import backfill_1m_candles
-from database.connection import AsyncSessionLocal, get_db, init_db
+from database.connection import AsyncSessionLocal, get_db
 from database.models import Alert, NewsItem, PriceCandle, Signal, TechnicalIndicator
 from indicators.binance_ws import BinanceWebSocketClient
 from indicators.calculator import Candle, IndicatorCalculator, IndicatorSnapshot
@@ -109,6 +112,35 @@ _backtest_job_error: Optional[str] = None
 _backtest_job_running = False
 _backtest_job_id: Optional[str] = None
 
+# Backtests and sweeps are CPU-heavy and share this process with the live
+# signal loop, so only one may run at a time across all research endpoints.
+RESEARCH_BUSY_MESSAGE = "Another backtest or sweep is already running. Wait and retry."
+_research_slot_taken = False
+
+
+def _try_take_research_slot() -> bool:
+    global _research_slot_taken
+    if _research_slot_taken:
+        return False
+    _research_slot_taken = True
+    return True
+
+
+def _release_research_slot() -> None:
+    global _research_slot_taken
+    _research_slot_taken = False
+
+
+@contextmanager
+def _research_slot():
+    if not _try_take_research_slot():
+        raise HTTPException(status_code=429, detail=RESEARCH_BUSY_MESSAGE)
+    try:
+        yield
+    finally:
+        _release_research_slot()
+
+
 # Startup / status tracking
 _startup_ready = False
 _app_start_time = time.time()
@@ -127,11 +159,12 @@ async def lifespan(app: FastAPI):
     global _startup_ready, _db_connected, _latest_fear_greed
     global _last_news_fetch, _news_count, _4h_last_refreshed
 
+    validate_auth_config()
     logger.info("BTC Signal Pro starting up...")
 
     # 1. Connect database
     try:
-        await init_db()
+        await auth_service.ensure_ready()
         _db_connected = True
         logger.info("Database connected.")
     except Exception as exc:
@@ -227,15 +260,22 @@ app = FastAPI(
     description="Production-grade Bitcoin trading signal API",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url=None if settings.is_deployed else "/docs",
+    redoc_url=None if settings.is_deployed else "/redoc",
+    openapi_url=None if settings.is_deployed else "/openapi.json",
 )
 
+# The last middleware added runs first: CORS stays outermost so preflights are
+# answered and rejections still carry CORS headers.
+app.add_middleware(AuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
+    allow_credentials="*" not in settings.cors_origins_list,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(auth_router)
 
 
 # ── REST Endpoints ────────────────────────────────────────────────────────────
@@ -243,15 +283,10 @@ app.add_middleware(
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint used by Railway for liveness probes."""
+    """Liveness probe for Railway. Public, so it reveals nothing else."""
     if not _startup_ready:
         raise HTTPException(status_code=503, detail="Service is starting up.")
-    return {
-        "status": "ok",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "candles_buffered": calculator.candle_count(),
-        "latest_price": binance_ws.latest_price,
-    }
+    return {"status": "ok"}
 
 
 @app.get("/api/status")
@@ -608,6 +643,8 @@ async def admin_quick_sweep(
     if async_run:
         if _sweep_running:
             return {"status": "running", "poll": "/api/admin/param-sweep/status"}
+        if not _try_take_research_slot():
+            return {"status": "busy", "message": RESEARCH_BUSY_MESSAGE}
         _sweep_result = None
         _sweep_error = None
         _sweep_running = True
@@ -633,23 +670,25 @@ async def admin_quick_sweep(
                 _sweep_error = str(exc)
             finally:
                 _sweep_running = False
+                _release_research_slot()
 
         _sweep_task = asyncio.create_task(_job(), name="quick-sweep")
         return {"status": "started", "poll": "/api/admin/param-sweep/status"}
 
     try:
-        frames = await _load_backtest_frames(days, db)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            lambda: run_quality_sweep(
-                frames["df"],
-                frames["df_4h"],
-                frames["fg_history"],
-                days=days,
-                fee_pct=taker_fee_pct,
-            ),
-        )
+        with _research_slot():
+            frames = await _load_backtest_frames(days, db)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                None,
+                lambda: run_quality_sweep(
+                    frames["df"],
+                    frames["df_4h"],
+                    frames["fg_history"],
+                    days=days,
+                    fee_pct=taker_fee_pct,
+                ),
+            )
     except HTTPException:
         raise
     except Exception as exc:
@@ -682,6 +721,8 @@ async def admin_param_sweep(
     if async_run:
         if _sweep_running:
             return {"status": "running", "message": "Sweep already in progress."}
+        if not _try_take_research_slot():
+            return {"status": "busy", "message": RESEARCH_BUSY_MESSAGE}
         _sweep_result = None
         _sweep_error = None
         _sweep_running = True
@@ -709,21 +750,23 @@ async def admin_param_sweep(
                 _sweep_error = str(exc)
             finally:
                 _sweep_running = False
+                _release_research_slot()
 
         _sweep_task = asyncio.create_task(_job(), name="param-sweep")
         return {"status": "started", "poll": "/api/admin/param-sweep/status"}
 
     try:
-        frames = await _load_backtest_frames(days, db)
-        return run_param_sweep(
-            frames["df"],
-            frames["df_4h"],
-            frames["fg_history"],
-            days=days,
-            fee_pct=taker_fee_pct,
-            isolated_only=isolated_only,
-            combos_only=combos_only,
-        )
+        with _research_slot():
+            frames = await _load_backtest_frames(days, db)
+            return run_param_sweep(
+                frames["df"],
+                frames["df_4h"],
+                frames["fg_history"],
+                days=days,
+                fee_pct=taker_fee_pct,
+                isolated_only=isolated_only,
+                combos_only=combos_only,
+            )
     except HTTPException:
         raise
     except Exception as exc:
@@ -844,10 +887,10 @@ async def run_backtest(
     )
 
     if async_run:
-        if _backtest_job_running:
+        if not _try_take_research_slot():
             return {
                 "status": "busy",
-                "message": "A different backtest job is already running. Wait and retry.",
+                "message": RESEARCH_BUSY_MESSAGE,
                 "poll": "/api/admin/backtest/status",
             }
         job_id = str(uuid.uuid4())
@@ -868,12 +911,14 @@ async def run_backtest(
                 _backtest_job_error = str(exc)
             finally:
                 _backtest_job_running = False
+                _release_research_slot()
 
         _backtest_job_task = asyncio.create_task(_job(), name="backtest")
         return {"status": "started", "job_id": job_id, "poll": "/api/admin/backtest/status"}
 
     try:
-        result = await _run_backtest_core(days, db, options, gate_mode)
+        with _research_slot():
+            result = await _run_backtest_core(days, db, options, gate_mode)
         result["days"] = days
         return result
     except HTTPException:
@@ -914,32 +959,33 @@ async def run_deadzone_analysis(
         raise HTTPException(status_code=400, detail="days must be between 1 and 180.")
 
     try:
-        frames = await _load_backtest_frames(days, db)
-        df = frames["df"]
-        df_4h = frames["df_4h"]
-        fg_history = frames["fg_history"]
+        with _research_slot():
+            frames = await _load_backtest_frames(days, db)
+            df = frames["df"]
+            df_4h = frames["df_4h"]
+            fg_history = frames["fg_history"]
 
-        if df_4h is None or df_4h.empty:
-            raise HTTPException(status_code=503, detail="4H candle data unavailable.")
-        if not fg_history:
-            raise HTTPException(status_code=503, detail="Fear & Greed history unavailable.")
+            if df_4h is None or df_4h.empty:
+                raise HTTPException(status_code=503, detail="4H candle data unavailable.")
+            if not fg_history:
+                raise HTTPException(status_code=503, detail="Fear & Greed history unavailable.")
 
-        options = BacktestOptions(taker_fee_pct=taker_fee_pct)
-        loop = asyncio.get_running_loop()
-        engine = BacktestEngine()
+            options = BacktestOptions(taker_fee_pct=taker_fee_pct)
+            loop = asyncio.get_running_loop()
+            engine = BacktestEngine()
 
-        def _analyze() -> dict:
-            _, signals = engine.collect_signals(df, options)
-            report = engine.analyze_deadzone_opportunity(
-                df, signals, df_4h, fg_history, options=options
-            )
-            report["days"] = days
-            report["candles_used"] = len(df)
-            report["4h_candles_used"] = len(df_4h)
-            report["fg_days_used"] = len(fg_history)
-            return report
+            def _analyze() -> dict:
+                _, signals = engine.collect_signals(df, options)
+                report = engine.analyze_deadzone_opportunity(
+                    df, signals, df_4h, fg_history, options=options
+                )
+                report["days"] = days
+                report["candles_used"] = len(df)
+                report["4h_candles_used"] = len(df_4h)
+                report["fg_days_used"] = len(fg_history)
+                return report
 
-        return await loop.run_in_executor(None, _analyze)
+            return await loop.run_in_executor(None, _analyze)
 
     except HTTPException:
         raise
@@ -1036,6 +1082,23 @@ async def _load_backtest_frames(days: int, db: AsyncSession) -> dict:
 # ── WebSocket Endpoint ────────────────────────────────────────────────────────
 
 
+WS_PING_INTERVAL_S = 30
+
+
+async def _ws_still_authorised(websocket: WebSocket) -> bool:
+    """The middleware only checks at connect, so an open feed is re-checked to
+    end it soon after logout, expiry or removal."""
+    if not settings.AUTH_ENABLED:
+        return True
+    try:
+        token = websocket.cookies.get(settings.session_cookie_name)
+        return await auth_service.resolve_session(token) is not None
+    except Exception as exc:
+        # Revoking also needs the database, so an outage cannot hide one.
+        logger.warning("Could not re-check WebSocket session: %s", exc)
+        return True
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """
@@ -1068,7 +1131,10 @@ async def websocket_endpoint(websocket: WebSocket):
 
         # Keep connection alive — actual messages are pushed by the broadcaster
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(WS_PING_INTERVAL_S)
+            if not await _ws_still_authorised(websocket):
+                await websocket.close(code=WS_CLOSE_UNAUTHENTICATED)
+                break
             await websocket.send_text(json.dumps({"type": "ping"}))
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected.")

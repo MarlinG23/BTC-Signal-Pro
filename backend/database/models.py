@@ -7,6 +7,8 @@ Each table maps directly to a domain concept:
   - Signal        → generated buy/sell signals with confidence
   - NewsItem      → fetched and filtered news articles
   - Alert         → fired notifications (price, signal, news, liquidation)
+  - User          → accounts allowed to use the app
+  - AuthSession   → active logins
 """
 
 from datetime import datetime
@@ -231,3 +233,34 @@ class Alert(Base):
 
     def __repr__(self) -> str:
         return f"<Alert {self.alert_type} sent={self.is_sent}>"
+
+
+class User(Base):
+    """An account that may log in. Created by the owner; there is no sign-up."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(10), nullable=False)  # owner | member
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    def __repr__(self) -> str:
+        return f"<User {self.username} role={self.role}>"
+
+
+class AuthSession(Base):
+    """One active login. Stores a hash of the cookie token, never the token."""
+
+    __tablename__ = "auth_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
