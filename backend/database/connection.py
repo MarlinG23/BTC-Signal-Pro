@@ -42,7 +42,9 @@ def _ssl_connect_args(database_url: str) -> dict:
 # process may be recycled frequently.
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.APP_ENV == "development",
+    # Echoed SQL and error text include bound values such as password hashes.
+    echo=settings.APP_ENV == "development" and not settings.is_deployed,
+    hide_parameters=settings.is_deployed,
     pool_pre_ping=True,
     poolclass=NullPool,
     connect_args=_ssl_connect_args(settings.DATABASE_URL),
